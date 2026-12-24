@@ -49,3 +49,8 @@ temp/
 .AppleDouble
 .Spotlight-V100
 .vscode/
+.vercel
+_uv/
+api/pyproject.toml
+api/uv.lock
+api/.python-version
