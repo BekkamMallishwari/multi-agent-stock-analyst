@@ -25,6 +25,7 @@ export const researchStock = async (ticker: string) => (await api.post<ResearchR
 export const getResearchHistory = async () => (await api.get<{ items: ResearchHistoryItem[] }>('/api/research/history')).data.items
 export const getResearchReport = async (id: number) => (await api.get<ResearchResponse>(`/api/research/history/${id}`)).data
 export const deleteResearchReport = async (id: number) => { await api.delete(`/api/research/history/${id}`) }
+export const exportResearchReport = async (id: number, format: 'markdown' | 'pdf') => (await api.get(`/api/research/history/${id}/export/${format}`, { responseType: 'blob' })).data as Blob
 export const getSavedStocks = async () => (await api.get<SavedStock[]>('/api/stocks/saved')).data
 export const saveStock = async (ticker: string, companyName: string | null) => (await api.post<SavedStock>('/api/stocks/saved', { ticker, company_name: companyName })).data
 export const deleteSavedStock = async (id: number) => { await api.delete(`/api/stocks/saved/${id}`) }

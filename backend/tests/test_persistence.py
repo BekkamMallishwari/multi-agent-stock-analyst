@@ -76,6 +76,15 @@ def test_research_persistence_history_report_and_delete(monkeypatch, tmp_path) -
             assert report.status_code == 200
             assert report.json()["consolidated_report"]
             assert report.json()["source_information"]["warnings"] == ["test warning"]
+            markdown = client.get(f"/api/research/history/{report_id}/export/markdown", headers=headers)
+            assert markdown.status_code == 200
+            assert markdown.headers["content-type"].startswith("text/markdown")
+            assert "Persisted Company" in markdown.text
+            pdf = client.get(f"/api/research/history/{report_id}/export/pdf", headers=headers)
+            assert pdf.status_code == 200
+            assert pdf.content.startswith(b"%PDF-1.4")
+            assert "attachment" in pdf.headers["content-disposition"]
+            assert client.get(f"/api/research/history/{report_id}/export/markdown").status_code == 401
 
             missing = client.get("/api/research/history/99999", headers=headers)
             assert missing.status_code == 404

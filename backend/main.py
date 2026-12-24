@@ -1,4 +1,4 @@
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,6 +34,7 @@ from services.gemini_service import (
 from services.stock_data import StockDataError, fetch_stock_data, search_tickers
 from services.persistence import save_research
 from services.auth import create_access_token, hash_password, verify_password
+from services.export import report_markdown, report_pdf
 
 app = FastAPI(title="Multi-Agent Stock Analyst API")
 initialize_database()
@@ -178,6 +179,25 @@ def get_research_report(research_id: int, db: Session = Depends(get_db), user: U
     if report is None:
         raise HTTPException(status_code=404, detail="Research report was not found.")
     return ResearchResponse.model_validate(report.response_json)
+
+
+def _owned_report(research_id: int, db: Session, user: User) -> ResearchReport:
+    report = db.scalar(select(ResearchReport).join(ResearchTask).where(ResearchReport.research_task_id == research_id, ResearchTask.user_id == user.id))
+    if report is None:
+        raise HTTPException(status_code=404, detail="Research report was not found.")
+    return report
+
+
+@app.get("/api/research/history/{research_id}/export/markdown")
+def export_markdown(research_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
+    report = _owned_report(research_id, db, user)
+    return Response(content=report_markdown(report.response_json), media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="research-{research_id}.md"'})
+
+
+@app.get("/api/research/history/{research_id}/export/pdf")
+def export_pdf(research_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
+    report = _owned_report(research_id, db, user)
+    return Response(content=report_pdf(report.response_json), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="research-{research_id}.pdf"'})
 
 
 @app.delete("/api/research/history/{research_id}", status_code=204)
