@@ -3,6 +3,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from agents.evidence import evidence_from_snapshot
+from agents.models import AgentFinding
+
 
 def _last(series: pd.Series) -> float | None:
     if series.empty or pd.isna(series.iloc[-1]):
@@ -11,6 +14,19 @@ def _last(series: pd.Series) -> float | None:
 
 
 def analyze(snapshot: dict[str, Any]) -> dict[str, Any]:
+    source_evidence = evidence_from_snapshot(snapshot)
+
+    def findings_for(indicators: dict[str, float], limitations: list[str] | None = None) -> list[dict[str, Any]]:
+        return [
+            AgentFinding(
+                claim=name,
+                value=value,
+                evidence=[reference.model_copy(update={"locator": f"prices.{name}"}) for reference in source_evidence],
+                limitations=limitations or [],
+            ).model_dump(mode="json")
+            for name, value in indicators.items()
+        ]
+
     prices = snapshot.get("prices", [])
     if not prices:
         return {
@@ -18,6 +34,7 @@ def analyze(snapshot: dict[str, Any]) -> dict[str, Any]:
             "calculated_indicators": {},
             "interpretation": "No historical price data was available to interpret.",
             "calculation_notes": ["No indicators were calculated."],
+            "findings": [],
         }
 
     frame = pd.DataFrame(prices)
@@ -28,6 +45,7 @@ def analyze(snapshot: dict[str, Any]) -> dict[str, Any]:
             "calculated_indicators": {},
             "interpretation": "No valid closing prices were available to interpret.",
             "calculation_notes": ["No indicators were calculated."],
+            "findings": [],
         }
     close = pd.to_numeric(frame[close_column], errors="coerce").dropna()
     if close.empty:
@@ -36,6 +54,7 @@ def analyze(snapshot: dict[str, Any]) -> dict[str, Any]:
             "calculated_indicators": {},
             "interpretation": "No valid closing prices were available to interpret.",
             "calculation_notes": ["No indicators were calculated."],
+            "findings": [],
         }
 
     indicators: dict[str, float] = {"latest_close": float(close.iloc[-1])}
@@ -105,4 +124,5 @@ def analyze(snapshot: dict[str, Any]) -> dict[str, Any]:
         "calculated_indicators": indicators,
         "interpretation": interpretation,
         "calculation_notes": notes,
+        "findings": findings_for(indicators, ["Indicators are calculated from the available historical prices."]),
     }

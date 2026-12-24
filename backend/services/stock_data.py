@@ -8,6 +8,7 @@ from urllib.parse import quote
 import pandas as pd
 import yfinance as yf
 
+from services.financial_history import normalize_financial_history
 logger = logging.getLogger(__name__)
 
 class StockDataError(Exception):
@@ -40,6 +41,19 @@ def _statement_values(statement: Any) -> dict[str, float]:
                 values[str(label)] = number
                 break
     return values
+
+
+def _statement_periods(statement: Any) -> dict[str, str]:
+    """Return the reporting period used for each normalized statement value."""
+    if not isinstance(statement, pd.DataFrame) or statement.empty:
+        return {}
+    periods: dict[str, str] = {}
+    for label, row in statement.iterrows():
+        for column, value in row.items():
+            if _number(value) is not None:
+                periods[str(label)] = str(column)
+                break
+    return periods
 
 
 def _news_item(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -148,13 +162,17 @@ def fetch_stock_data(ticker_symbol: str) -> dict[str, Any]:
             "grossProfits",
         )
     }
+    annual_statements: dict[str, Any] = {}
     for attribute, label in (
         ("income_stmt", "income_statement"),
         ("balance_sheet", "balance_sheet"),
         ("cashflow", "cash_flow"),
     ):
         try:
-            financial_data[label] = _statement_values(getattr(ticker, attribute))
+            statement = getattr(ticker, attribute)
+            annual_statements[label] = statement
+            financial_data[label] = _statement_values(statement)
+            financial_data[f"{label}_periods"] = _statement_periods(statement)
         except Exception as exc:
             logger.warning(
                 "Yahoo Finance %s request failed (%s).",
@@ -162,7 +180,20 @@ def fetch_stock_data(ticker_symbol: str) -> dict[str, Any]:
                 type(exc).__name__,
             )
             financial_data[label] = {}
+            financial_data[f"{label}_periods"] = {}
             warnings.append(f"{label.replace('_', ' ').title()} data is unavailable.")
+
+    quarterly_statements: dict[str, Any] = {}
+    for attribute, label in (
+        ("quarterly_income_stmt", "income_statement"),
+        ("quarterly_balance_sheet", "balance_sheet"),
+        ("quarterly_cashflow", "cash_flow"),
+    ):
+        try:
+            quarterly_statements[label] = getattr(ticker, attribute)
+        except Exception as exc:
+            logger.warning("Yahoo Finance quarterly %s request failed (%s).", label, type(exc).__name__)
+            quarterly_statements[label] = pd.DataFrame()
 
     try:
         raw_news = ticker.news or []
@@ -208,6 +239,16 @@ def fetch_stock_data(ticker_symbol: str) -> dict[str, Any]:
         },
         "prices": prices,
         "financial_data": financial_data,
+        "financial_history": normalize_financial_history(
+            {"annual": {
+                "income_statement": annual_statements.get("income_statement", pd.DataFrame()),
+                "balance_sheet": annual_statements.get("balance_sheet", pd.DataFrame()),
+                "cash_flow": annual_statements.get("cash_flow", pd.DataFrame()),
+            }, "quarterly": quarterly_statements},
+            currency=profile.get("currency"),
+            provider="Yahoo Finance via yfinance",
+            retrieved_at=_timestamp(),
+        ),
         "news": news,
         "source_information": {
             "provider": "Yahoo Finance via yfinance",

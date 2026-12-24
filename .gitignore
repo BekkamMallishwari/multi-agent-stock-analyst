@@ -4,6 +4,12 @@
 !.env.example
 backend/.env
 frontend/.env
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+secrets*.json
 
 # Python
 venv/
@@ -23,7 +29,23 @@ frontend/dist/
 *.db
 *.sqlite
 *.sqlite3
+*.sqlite-journal
+*.db-wal
+*.db-shm
+*.bak
+*.backup
+*.dump
+*.sql.gz
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+.tmp/
 
 # OS and editor
 .DS_Store
+.AppleDouble
+.Spotlight-V100
 .vscode/

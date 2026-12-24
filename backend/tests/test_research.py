@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
 
 from fastapi.testclient import TestClient
 import pandas as pd
@@ -117,7 +118,157 @@ def test_supervisor_retries_failed_agent_and_collects_other_results(monkeypatch)
     assert result["agent_statuses"]["technical"]["status"] == "succeeded"
     assert result["results"]["fundamental"] is None
     assert "analysis failed" in result["consolidated_report"]
-    assert result["ai_summary"] == "Evidence summary."
+    assert result["ai_summary"] is None
+    assert result["report_status"] == "deterministic_fallback"
+
+
+def test_supervisor_runs_independent_agents_in_parallel_and_fans_in_results(monkeypatch) -> None:
+    barrier = Barrier(3)
+    seen_snapshots = []
+
+    def independent_agent(snapshot: dict) -> dict:
+        seen_snapshots.append(snapshot)
+        barrier.wait(timeout=2)
+        return {"availability": "available", "findings": []}
+
+    monkeypatch.setattr(supervisor.fundamental_agent, "analyze", independent_agent)
+    monkeypatch.setattr(supervisor.technical_agent, "analyze", independent_agent)
+    monkeypatch.setattr(supervisor.news_agent, "analyze", independent_agent)
+    monkeypatch.setattr(
+        supervisor.risk_agent,
+        "analyze",
+        lambda snapshot, fundamental, technical, news: {
+            "availability": "available",
+            "annualized_volatility_pct": None,
+            "maximum_drawdown_pct": None,
+            "risk_factors": [],
+            "uncertainty": [],
+            "conflicting_findings": [],
+        },
+    )
+    monkeypatch.setattr(supervisor, "generate_response", lambda prompt: "Evidence summary.")
+
+    snapshot = _snapshot()
+    result = supervisor.run_research(snapshot)
+
+    assert len(seen_snapshots) == 3
+    assert all(item is snapshot for item in seen_snapshots)
+    assert set(result["results"]) == {"fundamental", "technical", "news", "risk"}
+    assert all(result["agent_statuses"][name]["attempts"] == 1 for name in ("fundamental", "technical", "news", "risk"))
+
+
+def test_supervisor_runs_risk_after_independent_fan_in(monkeypatch) -> None:
+    events: list[str] = []
+
+    def independent_agent(snapshot: dict) -> dict:
+        events.append("independent")
+        return {"availability": "available", "findings": []}
+
+    monkeypatch.setattr(supervisor.fundamental_agent, "analyze", independent_agent)
+    monkeypatch.setattr(supervisor.technical_agent, "analyze", independent_agent)
+    monkeypatch.setattr(supervisor.news_agent, "analyze", independent_agent)
+
+    def risk(snapshot, fundamental, technical, news):
+        events.append("risk")
+        assert fundamental is not None
+        assert technical is not None
+        assert news is not None
+        return {"availability": "available", "risk_factors": [], "uncertainty": [], "conflicting_findings": []}
+
+    monkeypatch.setattr(supervisor.risk_agent, "analyze", risk)
+    monkeypatch.setattr(supervisor, "generate_response", lambda prompt: "Evidence summary.")
+
+    supervisor.run_research(_snapshot())
+
+    assert events[-1] == "risk"
+    assert events[:-1] == ["independent", "independent", "independent"]
+
+
+def test_supervisor_preserves_successful_parallel_results_when_one_branch_fails(monkeypatch) -> None:
+    def failing_fundamental(snapshot: dict) -> dict:
+        raise RuntimeError("provider failure")
+
+    monkeypatch.setattr(supervisor.fundamental_agent, "analyze", failing_fundamental)
+    monkeypatch.setattr(
+        supervisor.technical_agent,
+        "analyze",
+        lambda snapshot: {"availability": "available", "calculated_indicators": {"latest_close": 10.0}},
+    )
+    monkeypatch.setattr(
+        supervisor.news_agent,
+        "analyze",
+        lambda snapshot: {"availability": "available", "articles": []},
+    )
+    monkeypatch.setattr(
+        supervisor.risk_agent,
+        "analyze",
+        lambda snapshot, fundamental, technical, news: {
+            "availability": "partial",
+            "risk_factors": [],
+            "uncertainty": ["Fundamentals unavailable."],
+            "conflicting_findings": [],
+        },
+    )
+    monkeypatch.setattr(supervisor, "generate_response", lambda prompt: "Evidence summary.")
+
+    result = supervisor.run_research(_snapshot())
+
+    assert result["results"]["fundamental"] is None
+    assert result["results"]["technical"]["calculated_indicators"]["latest_close"] == 10.0
+    assert result["results"]["news"]["articles"] == []
+    assert result["agent_statuses"]["fundamental"] == {"status": "failed", "attempts": 2}
+    assert result["agent_statuses"]["technical"]["status"] == "succeeded"
+    assert result["failures"]["fundamental"]["category"] == "UNKNOWN"
+    assert result["failures"]["fundamental"]["agent_name"] == "fundamental"
+    assert "provider failure" not in result["failures"]["fundamental"]["message"]
+
+
+def test_failure_classification_and_retry_policy() -> None:
+    assert supervisor.classify_agent_exception(TimeoutError()) == "TIMEOUT"
+    assert supervisor.classify_agent_exception(ConnectionError()) == "TRANSIENT"
+    assert supervisor.classify_agent_exception(ValueError("bad input")) == "INVALID_DATA"
+    assert supervisor.classify_agent_exception(PermissionError()) == "PERMANENT"
+    assert supervisor.classify_agent_exception(RuntimeError()) == "UNKNOWN"
+
+    permanent = supervisor._failure_for("technical", ValueError("secret input"), 1, 3)
+    assert permanent.category == "INVALID_DATA"
+    assert permanent.retry_allowed is False
+    assert permanent.retryable is False
+    assert permanent.message != "secret input"
+
+
+def test_timeout_retries_until_configured_attempt_limit(monkeypatch) -> None:
+    calls = 0
+
+    def timeout(snapshot: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        raise TimeoutError("private timeout details")
+
+    monkeypatch.setenv("AGENT_MAX_ATTEMPTS", "3")
+    result, status = supervisor._run_agent_with_retries("technical", type("Agent", (), {"analyze": staticmethod(timeout)}), _snapshot())
+
+    assert result is None
+    assert calls == 3
+    assert status["attempts"] == 3
+    assert status["failure"]["category"] == "TIMEOUT"
+    assert status["failure"]["retry_allowed"] is False
+
+
+def test_permanent_failure_is_not_retried(monkeypatch) -> None:
+    calls = 0
+
+    def permanent(snapshot: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        raise ValueError("invalid provider payload")
+
+    result, status = supervisor._run_agent_with_retries("news", type("Agent", (), {"analyze": staticmethod(permanent)}), _snapshot())
+
+    assert result is None
+    assert calls == 1
+    assert status["failure"]["category"] == "INVALID_DATA"
+    assert status["failure"]["retry_allowed"] is False
 
 
 def test_research_api_returns_structured_results(monkeypatch) -> None:
@@ -137,7 +288,9 @@ def test_research_api_returns_structured_results(monkeypatch) -> None:
     assert body["risk_analysis"]["maximum_drawdown_pct"] == 0.0
     assert body["agent_statuses"]["risk"]["attempts"] == 1
     assert body["source_information"]["provider"] == "Yahoo Finance via yfinance"
-    assert body["ai_summary"] == "Evidence summary."
+    assert body["ai_summary"] is None
+    assert body["report_status"] == "deterministic_fallback"
+    assert body["dcf_valuation"] is None
 
 
 def test_research_api_reports_invalid_ticker(monkeypatch) -> None:

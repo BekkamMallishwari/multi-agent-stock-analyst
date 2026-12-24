@@ -1,3 +1,6 @@
+import logging
+import os
+
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
@@ -25,6 +28,7 @@ from schemas import (
     TechnicalAnalysis,
     TokenResponse,
     UserResponse,
+    FinancialHealthScore,
 )
 from services.gemini_service import (
     GeminiAPIError,
@@ -33,15 +37,37 @@ from services.gemini_service import (
 )
 from services.stock_data import StockDataError, fetch_stock_data, search_tickers
 from services.persistence import save_research
+from services.growth_analysis import analyze_growth
 from services.auth import create_access_token, hash_password, verify_password
-from services.export import report_markdown, report_pdf
+from services.export import export_payload, report_markdown, report_pdf
+from services.dcf_inputs import prepare_dcf_inputs
+from services.dcf_assumptions import prepare_dcf_assumptions
+from services.dcf_valuation import calculate_dcf_valuation
+from services.dcf_sensitivity import calculate_sensitivity
+from services.comparables import (
+    ComparableValuationResult,
+    PeerCompany,
+    calculate_implied_valuations,
+    calculate_peer_statistics,
+    extract_comparable_metrics,
+    retrieve_peer_snapshots,
+)
+from services.financial_health import calculate_financial_health
+
+logger = logging.getLogger(__name__)
+from agents.evidence import evidence_from_snapshot
 
 app = FastAPI(title="Multi-Agent Stock Analyst API")
 initialize_database()
 
+
+def _cors_origins() -> list[str]:
+    configured = os.getenv("CORS_ORIGINS", "http://localhost:5173")
+    return [origin.strip() for origin in configured.split(",") if origin.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=_cors_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "Authorization"],
@@ -111,11 +137,79 @@ def research_stock(
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
     state = run_research(snapshot)
+    dcf_result = None
+    if request.dcf_assumptions is not None and request.dcf_forecast is not None:
+        dcf_inputs = prepare_dcf_inputs(snapshot)
+        assumptions = prepare_dcf_assumptions(request.dcf_assumptions, currency=snapshot.get("company_info", {}).get("currency"))
+        dcf_result = calculate_dcf_valuation(dcf_inputs, assumptions, request.dcf_forecast)
+        if request.dcf_sensitivity_wacc is not None and request.dcf_sensitivity_growth is not None and dcf_result.get("status") in {"available", "partially_available"}:
+            dcf_result["sensitivity"] = calculate_sensitivity(dcf_inputs, assumptions, request.dcf_forecast, request.dcf_sensitivity_wacc, request.dcf_sensitivity_growth)
+    comparable_result = None
+    if request.comparable_peer_tickers is not None:
+        try:
+            target_metrics = extract_comparable_metrics(snapshot)
+            retrieved = retrieve_peer_snapshots(
+                request.comparable_peer_tickers,
+                target_ticker=snapshot["ticker"],
+                fetcher=fetch_stock_data,
+            )
+            statistics_result = calculate_peer_statistics(target_metrics, retrieved["peers"])
+            valuations_result = calculate_implied_valuations(target_metrics, statistics_result["statistics"])
+            exclusions = []
+            for compatibility in statistics_result["compatibility"]:
+                for exclusion in compatibility["excluded_metrics"]:
+                    exclusions.append({
+                        "peer_ticker": compatibility["peer"].ticker,
+                        "metric_name": exclusion.get("metric_name"),
+                        "reasons": exclusion.get("reasons", []),
+                    })
+            source = snapshot.get("source_information") or {}
+            info = snapshot.get("company_info") or {}
+            target_company = PeerCompany(
+                ticker=snapshot["ticker"],
+                name=info.get("name"),
+                exchange=info.get("exchange"),
+                sector=info.get("sector"),
+                industry=info.get("industry"),
+                country=info.get("country"),
+                currency=info.get("currency"),
+                provider=source.get("provider"),
+                retrieved_at=source.get("retrieved_at"),
+                evidence=evidence_from_snapshot(snapshot),
+            )
+            valuations = valuations_result["valuations"]
+            comparable_result = ComparableValuationResult(
+                status=("available" if any(item.status == "available" for item in valuations) else "partial" if retrieved["peers"] else "unavailable"),
+                target=target_company,
+                peers=retrieved["peers"],
+                metrics=target_metrics,
+                statistics=statistics_result["statistics"],
+                implied_valuations=valuations,
+                currency=info.get("currency"),
+                limitations=statistics_result["limitations"] + valuations_result["limitations"],
+                retrieval_failures=retrieved["failures"],
+                compatibility_exclusions=exclusions,
+                minimum_valid_peers=statistics_result["minimum_valid_peers"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
     results = state["results"]
     statuses = {
         name: AgentExecutionStatus(**status)
         for name, status in state["agent_statuses"].items()
     }
+
+    try:
+        growth_result = analyze_growth(snapshot.get("financial_history"))
+    except Exception as exc:  # growth is supplementary; preserve the research response
+        logger.exception("Growth analysis failed")
+        growth_result = {"availability": "unavailable", "observations": [], "calculations": [], "trends": [], "consistency": [], "volatility": [], "streaks": [], "acceleration": [], "divergence": [], "seasonality": [], "profitability_transitions": [], "limitations": [f"Growth analysis failed safely: {type(exc).__name__}."]}
+
+    try:
+        financial_health_result = calculate_financial_health(results.get("fundamental"), snapshot.get("financial_history"), growth_result, results.get("risk"))
+    except Exception:
+        logger.exception("Financial health scoring failed")
+        financial_health_result = {"availability": "unavailable", "score": None, "coverage_pct": 0, "minimum_coverage_pct": 50, "minimum_dimensions": 3, "dimensions": [], "dimension_weights": {}, "reasons": ["Financial health scoring failed safely."], "limitations": ["The supplementary score could not be calculated."]}
 
     response = ResearchResponse(
         ticker=snapshot["ticker"],
@@ -140,8 +234,16 @@ def research_stock(
         report_status=state["report_status"],
         source_information=SourceInformation(**snapshot["source_information"]),
         agent_statuses=statuses,
+        dcf_valuation=dcf_result,
+        comparable_valuation=comparable_result,
+        growth_analysis=growth_result,
+        financial_health=FinancialHealthScore.model_validate(financial_health_result),
     )
-    save_research(db, snapshot, state, response.model_dump(), user_id=user.id if user else None)
+    save_research(
+        db, snapshot, state, response.model_dump(), user_id=user.id if user else None,
+        dcf_result=dcf_result,
+        comparable_result=comparable_result.model_dump(mode="json") if comparable_result else None,
+    )
     return response
 
 
@@ -178,7 +280,14 @@ def get_research_report(research_id: int, db: Session = Depends(get_db), user: U
     )
     if report is None:
         raise HTTPException(status_code=404, detail="Research report was not found.")
-    return ResearchResponse.model_validate(report.response_json)
+    try:
+        return ResearchResponse.model_validate(report.response_json)
+    except Exception:
+        # Legacy reports may contain an invalid optional growth payload. Keep
+        # all other persisted analyses readable and degrade only that section.
+        payload = dict(report.response_json or {})
+        payload["growth_analysis"] = {"availability": "unavailable", "limitations": ["Historical growth analysis was invalid and could not be loaded."]}
+        return ResearchResponse.model_validate(payload)
 
 
 def _owned_report(research_id: int, db: Session, user: User) -> ResearchReport:
@@ -191,13 +300,13 @@ def _owned_report(research_id: int, db: Session, user: User) -> ResearchReport:
 @app.get("/api/research/history/{research_id}/export/markdown")
 def export_markdown(research_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
     report = _owned_report(research_id, db, user)
-    return Response(content=report_markdown(report.response_json), media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="research-{research_id}.md"'})
+    return Response(content=report_markdown(export_payload(report)), media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="research-{research_id}.md"'})
 
 
 @app.get("/api/research/history/{research_id}/export/pdf")
 def export_pdf(research_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
     report = _owned_report(research_id, db, user)
-    return Response(content=report_pdf(report.response_json), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="research-{research_id}.pdf"'})
+    return Response(content=report_pdf(export_payload(report)), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="research-{research_id}.pdf"'})
 
 
 @app.delete("/api/research/history/{research_id}", status_code=204)

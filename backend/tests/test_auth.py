@@ -105,6 +105,8 @@ def test_research_history_requires_auth_and_isolated_by_user(monkeypatch, tmp_pa
         report_id = history.json()["items"][0]["id"]
         assert client.get("/api/research/history", headers={"Authorization": f"Bearer {token_two}"}).json()["items"] == []
         assert client.get(f"/api/research/history/{report_id}", headers={"Authorization": f"Bearer {token_two}"}).status_code == 404
+        assert client.get(f"/api/research/history/{report_id}/export/markdown", headers={"Authorization": f"Bearer {token_two}"}).status_code == 404
+        assert client.get(f"/api/research/history/{report_id}/export/pdf", headers={"Authorization": f"Bearer {token_two}"}).status_code == 404
         assert client.get("/api/research/history").status_code == 401
     finally:
         main.app.dependency_overrides.clear()

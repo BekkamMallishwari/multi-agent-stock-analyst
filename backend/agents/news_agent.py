@@ -2,6 +2,9 @@ from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
 
+from agents.evidence import evidence_from_snapshot, evidence_from_source
+from agents.models import AgentFinding
+
 
 _POSITIVE = {
     "beat", "beats", "growth", "grows", "gain", "gains", "profit", "profits",
@@ -55,9 +58,30 @@ def analyze(snapshot: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    snapshot_evidence = evidence_from_snapshot(snapshot)
+    findings = []
+    for index, article in enumerate(articles[:20]):
+        article_evidence = [
+            evidence_from_source(
+                source_id=f"{snapshot.get('ticker', 'unknown')}:news:{index}",
+                url=article["url"],
+                provider=next((item.provider for item in snapshot_evidence if item.provider), None),
+                retrieved_at=next((item.retrieved_at for item in snapshot_evidence if item.retrieved_at), None),
+            )
+        ] if article.get("url") else snapshot_evidence
+        findings.append(
+            AgentFinding(
+                claim=article["title"],
+                interpretation=article["summary"],
+                evidence=article_evidence,
+                limitations=["Sentiment is based on headline keywords only."],
+            ).model_dump(mode="json")
+        )
+
     return {
         "availability": "available" if articles else "unavailable",
         "articles": articles[:20],
         "method": "Sentiment is a simple headline keyword classification, not an AI judgment.",
         "note": "Headline text is used as the summary; no article content was inferred.",
+        "findings": findings,
     }
