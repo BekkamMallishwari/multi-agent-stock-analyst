@@ -14,6 +14,68 @@ class GeminiResponse(BaseModel):
     response: str
 
 
+class UserResponse(BaseModel):
+    id: int
+    name: str | None = None
+    email: str
+
+
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        email = value.lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            raise ValueError("A valid email address is required.")
+        return email
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        return value.lower()
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserResponse
+
+
+class SavedStockRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    ticker: str = Field(min_length=1, max_length=20)
+    company_name: str | None = Field(default=None, max_length=255)
+
+    @field_validator("ticker")
+    @classmethod
+    def normalize_ticker(cls, value: str) -> str:
+        ticker = value.upper()
+        if not re.fullmatch(r"[A-Z0-9.^=-]+", ticker):
+            raise ValueError("Ticker may contain only letters, numbers, '.', '^', '=', and '-'.")
+        return ticker
+
+
+class SavedStockResponse(BaseModel):
+    id: int
+    ticker: str
+    company_name: str | None = None
+    created_at: str
+
+
 class ResearchRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 

@@ -1,10 +1,11 @@
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from agents.supervisor import run_research
-from database import ResearchReport, ResearchTask, get_db, initialize_database
+from auth import get_current_user, get_optional_user
+from database import ResearchReport, ResearchTask, SavedStock, User, get_db, initialize_database
 from schemas import (
     AgentExecutionStatus,
     FundamentalAnalysis,
@@ -14,10 +15,16 @@ from schemas import (
     ResearchRequest,
     ResearchResponse,
     ResearchHistoryResponse,
+    LoginRequest,
+    RegisterRequest,
+    SavedStockRequest,
+    SavedStockResponse,
     RiskAnalysis,
     SourceInformation,
     StockSearchResult,
     TechnicalAnalysis,
+    TokenResponse,
+    UserResponse,
 )
 from services.gemini_service import (
     GeminiAPIError,
@@ -26,6 +33,7 @@ from services.gemini_service import (
 )
 from services.stock_data import StockDataError, fetch_stock_data, search_tickers
 from services.persistence import save_research
+from services.auth import create_access_token, hash_password, verify_password
 
 app = FastAPI(title="Multi-Agent Stock Analyst API")
 initialize_database()
@@ -35,13 +43,36 @@ app.add_middleware(
     allow_origins=["http://localhost:5173"],
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
 @app.get("/api/health")
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+def _user_response(user: User) -> UserResponse:
+    return UserResponse(id=user.id, name=user.name, email=user.email or "")
+
+
+@app.post("/api/auth/register", response_model=UserResponse, status_code=201)
+def register(request: RegisterRequest, db: Session = Depends(get_db)) -> UserResponse:
+    if db.scalar(select(User).where(User.email == request.email)) is not None:
+        raise HTTPException(status_code=409, detail="An account with that email already exists.")
+    user = User(name=request.name, email=request.email, password_hash=hash_password(request.password))
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return _user_response(user)
+
+
+@app.post("/api/auth/login", response_model=TokenResponse)
+def login(request: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
+    user = db.scalar(select(User).where(User.email == request.email))
+    if user is None or not user.password_hash or not verify_password(request.password, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+    return TokenResponse(access_token=create_access_token(user.id), user=_user_response(user))
 
 
 @app.post("/api/test-gemini", response_model=GeminiResponse)
@@ -68,7 +99,11 @@ def search_stocks(q: str = Query(min_length=1, max_length=100)) -> list[StockSea
 
 
 @app.post("/api/research", response_model=ResearchResponse)
-def research_stock(request: ResearchRequest, db: Session = Depends(get_db)) -> ResearchResponse:
+def research_stock(
+    request: ResearchRequest,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(get_optional_user),
+) -> ResearchResponse:
     try:
         snapshot = fetch_stock_data(request.ticker)
     except StockDataError as exc:
@@ -105,7 +140,7 @@ def research_stock(request: ResearchRequest, db: Session = Depends(get_db)) -> R
         source_information=SourceInformation(**snapshot["source_information"]),
         agent_statuses=statuses,
     )
-    save_research(db, snapshot, state, response.model_dump())
+    save_research(db, snapshot, state, response.model_dump(), user_id=user.id if user else None)
     return response
 
 
@@ -113,9 +148,10 @@ def research_stock(request: ResearchRequest, db: Session = Depends(get_db)) -> R
 def research_history(
     limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
 ) -> ResearchHistoryResponse:
     tasks = db.scalars(
-        select(ResearchTask).order_by(ResearchTask.created_at.desc()).limit(limit)
+        select(ResearchTask).where(ResearchTask.user_id == user.id).order_by(ResearchTask.created_at.desc()).limit(limit)
     ).all()
     return ResearchHistoryResponse(
         items=[
@@ -132,17 +168,48 @@ def research_history(
 
 
 @app.get("/api/research/history/{research_id}", response_model=ResearchResponse)
-def get_research_report(research_id: int, db: Session = Depends(get_db)) -> ResearchResponse:
-    report = db.scalar(select(ResearchReport).where(ResearchReport.research_task_id == research_id))
+def get_research_report(research_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> ResearchResponse:
+    report = db.scalar(
+        select(ResearchReport).join(ResearchTask).where(
+            ResearchReport.research_task_id == research_id,
+            ResearchTask.user_id == user.id,
+        )
+    )
     if report is None:
         raise HTTPException(status_code=404, detail="Research report was not found.")
     return ResearchResponse.model_validate(report.response_json)
 
 
 @app.delete("/api/research/history/{research_id}", status_code=204)
-def delete_research_report(research_id: int, db: Session = Depends(get_db)) -> None:
-    task = db.get(ResearchTask, research_id)
+def delete_research_report(research_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> None:
+    task = db.scalar(select(ResearchTask).where(ResearchTask.id == research_id, ResearchTask.user_id == user.id))
     if task is None:
         raise HTTPException(status_code=404, detail="Research report was not found.")
     db.delete(task)
+    db.commit()
+
+
+@app.get("/api/stocks/saved", response_model=list[SavedStockResponse])
+def list_saved_stocks(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> list[SavedStockResponse]:
+    stocks = db.scalars(select(SavedStock).where(SavedStock.user_id == user.id).order_by(SavedStock.created_at.desc())).all()
+    return [SavedStockResponse(id=stock.id, ticker=stock.ticker, company_name=stock.company_name, created_at=stock.created_at.isoformat()) for stock in stocks]
+
+
+@app.post("/api/stocks/saved", response_model=SavedStockResponse, status_code=201)
+def save_stock(request: SavedStockRequest, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> SavedStockResponse:
+    if db.scalar(select(SavedStock).where(SavedStock.user_id == user.id, SavedStock.ticker == request.ticker)) is not None:
+        raise HTTPException(status_code=409, detail="That ticker is already saved.")
+    stock = SavedStock(user_id=user.id, ticker=request.ticker, company_name=request.company_name)
+    db.add(stock)
+    db.commit()
+    db.refresh(stock)
+    return SavedStockResponse(id=stock.id, ticker=stock.ticker, company_name=stock.company_name, created_at=stock.created_at.isoformat())
+
+
+@app.delete("/api/stocks/saved/{stock_id}", status_code=204)
+def delete_saved_stock(stock_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> None:
+    stock = db.scalar(select(SavedStock).where(SavedStock.id == stock_id, SavedStock.user_id == user.id))
+    if stock is None:
+        raise HTTPException(status_code=404, detail="Saved stock was not found.")
+    db.delete(stock)
     db.commit()

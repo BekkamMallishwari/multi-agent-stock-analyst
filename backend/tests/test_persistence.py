@@ -53,7 +53,10 @@ def test_research_persistence_history_report_and_delete(monkeypatch, tmp_path) -
     monkeypatch.setattr(supervisor, "generate_response", lambda prompt: "Persisted summary")
     try:
         with TestClient(main.app) as client:
-            created = client.post("/api/research", json={"ticker": "TEST"})
+            client.post("/api/auth/register", json={"name": "Researcher", "email": "researcher@example.com", "password": "password one"})
+            token = client.post("/api/auth/login", json={"email": "researcher@example.com", "password": "password one"}).json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+            created = client.post("/api/research", json={"ticker": "TEST"}, headers=headers)
             assert created.status_code == 200
 
             with session_factory() as session:
@@ -64,21 +67,21 @@ def test_research_persistence_history_report_and_delete(monkeypatch, tmp_path) -
                 assert session.scalars(select(AgentResult)).all()
                 report_id = task.id
 
-            history = client.get("/api/research/history")
+            history = client.get("/api/research/history", headers=headers)
             assert history.status_code == 200
             assert history.json()["items"][0]["ticker"] == "TEST"
             assert history.json()["items"][0]["company_name"] == "Persisted Company"
 
-            report = client.get(f"/api/research/history/{report_id}")
+            report = client.get(f"/api/research/history/{report_id}", headers=headers)
             assert report.status_code == 200
             assert report.json()["consolidated_report"]
             assert report.json()["source_information"]["warnings"] == ["test warning"]
 
-            missing = client.get("/api/research/history/99999")
+            missing = client.get("/api/research/history/99999", headers=headers)
             assert missing.status_code == 404
-            deleted = client.delete(f"/api/research/history/{report_id}")
+            deleted = client.delete(f"/api/research/history/{report_id}", headers=headers)
             assert deleted.status_code == 204
-            assert client.get(f"/api/research/history/{report_id}").status_code == 404
+            assert client.get(f"/api/research/history/{report_id}", headers=headers).status_code == 404
     finally:
         main.app.dependency_overrides.clear()
         engine.dispose()

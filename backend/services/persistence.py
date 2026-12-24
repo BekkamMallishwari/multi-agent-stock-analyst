@@ -15,9 +15,11 @@ def save_research(
     snapshot: dict[str, Any],
     state: dict[str, Any],
     response: dict[str, Any],
+    user_id: int | None = None,
 ) -> ResearchTask:
     task = ResearchTask(
         ticker=snapshot["ticker"],
+        user_id=user_id,
         status=response["report_status"],
         completed_at=_now(),
     )

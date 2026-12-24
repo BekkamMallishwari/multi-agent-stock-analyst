@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timezone
 from typing import Generator
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, create_engine
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 
@@ -18,7 +18,9 @@ class User(Base):
     __tablename__ = "users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     email: Mapped[str | None] = mapped_column(String(320), unique=True, nullable=True, index=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     research_tasks: Mapped[list["ResearchTask"]] = relationship(back_populates="user")
     saved_stocks: Mapped[list["SavedStock"]] = relationship(back_populates="user")
@@ -102,6 +104,13 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 def initialize_database() -> None:
     Base.metadata.create_all(bind=engine)
+    if DATABASE_URL.startswith("sqlite"):
+        existing_columns = {column["name"] for column in inspect(engine).get_columns("users")}
+        with engine.begin() as connection:
+            if "name" not in existing_columns:
+                connection.execute(text("ALTER TABLE users ADD COLUMN name VARCHAR(120)"))
+            if "password_hash" not in existing_columns:
+                connection.execute(text("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255)"))
 
 
 def get_db() -> Generator[Session, None, None]:
