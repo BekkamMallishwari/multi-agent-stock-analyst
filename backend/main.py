@@ -1,7 +1,10 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from agents.supervisor import run_research
+from database import ResearchReport, ResearchTask, get_db, initialize_database
 from schemas import (
     AgentExecutionStatus,
     FundamentalAnalysis,
@@ -10,6 +13,7 @@ from schemas import (
     NewsAnalysis,
     ResearchRequest,
     ResearchResponse,
+    ResearchHistoryResponse,
     RiskAnalysis,
     SourceInformation,
     StockSearchResult,
@@ -21,14 +25,16 @@ from services.gemini_service import (
     generate_response,
 )
 from services.stock_data import StockDataError, fetch_stock_data, search_tickers
+from services.persistence import save_research
 
 app = FastAPI(title="Multi-Agent Stock Analyst API")
+initialize_database()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type"],
 )
 
@@ -62,7 +68,7 @@ def search_stocks(q: str = Query(min_length=1, max_length=100)) -> list[StockSea
 
 
 @app.post("/api/research", response_model=ResearchResponse)
-def research_stock(request: ResearchRequest) -> ResearchResponse:
+def research_stock(request: ResearchRequest, db: Session = Depends(get_db)) -> ResearchResponse:
     try:
         snapshot = fetch_stock_data(request.ticker)
     except StockDataError as exc:
@@ -75,7 +81,7 @@ def research_stock(request: ResearchRequest) -> ResearchResponse:
         for name, status in state["agent_statuses"].items()
     }
 
-    return ResearchResponse(
+    response = ResearchResponse(
         ticker=snapshot["ticker"],
         company_info=snapshot["company_info"],
         prices=snapshot["prices"],
@@ -99,3 +105,44 @@ def research_stock(request: ResearchRequest) -> ResearchResponse:
         source_information=SourceInformation(**snapshot["source_information"]),
         agent_statuses=statuses,
     )
+    save_research(db, snapshot, state, response.model_dump())
+    return response
+
+
+@app.get("/api/research/history", response_model=ResearchHistoryResponse)
+def research_history(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> ResearchHistoryResponse:
+    tasks = db.scalars(
+        select(ResearchTask).order_by(ResearchTask.created_at.desc()).limit(limit)
+    ).all()
+    return ResearchHistoryResponse(
+        items=[
+            {
+                "id": task.id,
+                "ticker": task.ticker,
+                "company_name": (task.report.response_json.get("company_info", {}).get("name") if task.report else None),
+                "status": task.status,
+                "created_at": task.created_at.isoformat(),
+            }
+            for task in tasks
+        ]
+    )
+
+
+@app.get("/api/research/history/{research_id}", response_model=ResearchResponse)
+def get_research_report(research_id: int, db: Session = Depends(get_db)) -> ResearchResponse:
+    report = db.scalar(select(ResearchReport).where(ResearchReport.research_task_id == research_id))
+    if report is None:
+        raise HTTPException(status_code=404, detail="Research report was not found.")
+    return ResearchResponse.model_validate(report.response_json)
+
+
+@app.delete("/api/research/history/{research_id}", status_code=204)
+def delete_research_report(research_id: int, db: Session = Depends(get_db)) -> None:
+    task = db.get(ResearchTask, research_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Research report was not found.")
+    db.delete(task)
+    db.commit()

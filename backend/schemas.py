@@ -122,3 +122,15 @@ class ResearchResponse(BaseModel):
     report_status: Literal["ai_summary_available", "deterministic_fallback"]
     source_information: SourceInformation
     agent_statuses: dict[str, AgentExecutionStatus]
+
+
+class ResearchHistoryItem(BaseModel):
+    id: int
+    ticker: str
+    company_name: str | None = None
+    status: str
+    created_at: str
+
+
+class ResearchHistoryResponse(BaseModel):
+    items: list[ResearchHistoryItem]
